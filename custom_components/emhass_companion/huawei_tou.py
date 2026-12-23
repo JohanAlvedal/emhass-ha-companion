@@ -11,9 +11,11 @@ from zoneinfo import ZoneInfo
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 
+from . import huawei_passive as passive
 from .configuration import EmhassConfig
 from .const import MODE_FORCE_CHARGE, MODE_FORCE_DISCHARGE, MODE_IDLE, MODE_SELF_CONSUME
 from .fleet import Topology, build_topology_from_entry, request_snapshot, shared_actuator_errors
+from .huawei_hybrid import plan_hybrid
 from .models import Plan
 from .strategy import decide_battery, decide_fleet_battery
 
@@ -73,7 +75,7 @@ def _actual(state):
     return _periods(minutes)
 
 
-def _report_status(state, now):
+def _report_status(state, now, max_age=_REPORT_AGE):
     value = getattr(state, "state", None)
     if not isinstance(value, str) or value.strip().lower() in (
         "",
@@ -85,10 +87,10 @@ def _report_status(state, now):
     reported = getattr(state, "last_reported", None)
     if not isinstance(reported, datetime) or reported.utcoffset() is None or reported > now:
         return "unknown"
-    return "stale" if now - reported > _REPORT_AGE else "recent"
+    return "stale" if now - reported > max_age else "recent"
 
 
-def discover(hass, device_id):
+def discover(hass, device_id, inverter_id=None):
     """Inspect only the specified Huawei Solar registry device and cached HA states."""
     registry = er.async_get(hass)
     found = {}
@@ -97,17 +99,24 @@ def discover(hass, device_id):
         _EMMA,
         "storage_working_mode_settings",
         "emma_ess_control_mode",
-        "storage_maximum_charging_power",
-        "storage_maximum_discharging_power",
-        "storage_charge_from_grid_function",
+        *passive.UNITS,
+        passive.FORCED,
+        passive.GRID,
     }
-    for entry in er.async_entries_for_device(registry, device_id):
-        key = entry.translation_key
-        if entry.platform == "huawei_solar" and key in keys:
-            found[key] = hass.states.get(entry.entity_id) if key not in found else None
+    for device in {device_id, inverter_id if isinstance(inverter_id, str) else None} - {None, ""}:
+        for entry in er.async_entries_for_device(registry, device):
+            key = entry.translation_key
+            if device != device_id and key not in passive.RATINGS:
+                continue
+            if entry.platform == "huawei_solar" and key in keys:
+                found[key] = hass.states.get(entry.entity_id) if key not in found else None
     now = dt_util.utcnow()
-    reports = {k: _report_status(s, now) for k, s in found.items()}
+    reports = {
+        k: _report_status(s, now, passive.LIVE_AGE if k in passive.LIVE else _REPORT_AGE)
+        for k, s in found.items()
+    }
     found = {k: s for k, s in found.items() if reports[k] == "recent"}
+    settings, ranges = passive.normalize(found, reports)
     targets = reports.keys() & {_TOU, _EMMA}
     target = next(iter(targets)) if len(targets) == 1 else None
     emma = target == _EMMA
@@ -127,14 +136,23 @@ def discover(hass, device_id):
         actual=_actual(found.get(target)),
         tou_option=option in options if known else None,
         service_registered=hass.services.has_service("huawei_solar", "set_tou_periods"),
-        settings={k: s.state for k, s in found.items()},
+        settings=settings,
+        number_ranges=ranges,
+        units={k: u for k, u in passive.UNITS.items() if k in settings},
+        mode_options=list(options) if known else None,
+        forced=passive.forced_summary(found.get(passive.FORCED)),
+        missing=sorted(keys - reports.keys()),
+        registered={
+            name: hass.services.has_service("huawei_solar", name)
+            for name in ("forcible_charge", "forcible_discharge", "stop_forcible_charge")
+        },
     )
 
 
 def _check_controllers(topology):
     errors = shared_actuator_errors(topology)
     if errors:
-        raise ValueError("; ".join(errors))
+        raise ValueError("Shared actuator or multiple batteries on one command channel")
     # Companion checks shared entities. Huawei actions also use opaque device IDs.
     seen = set()
     for inverter in topology.inverters:
@@ -216,8 +234,11 @@ def compile_schedule(
                 raise ValueError("Opposing fleet flows")
             power = row.fleet.battery_power_w.get(battery_id)
             soc = row.fleet.battery_soc.get(battery_id)
+        ac = row.fleet.inverter_power_w.get(battery.inverter_id) if fleet else row.p_hybrid_inverter
         if power is None or not all(
-            isfinite(x) for x in (power, soc, row.p_grid, row.p_pv_curtailment) if x is not None
+            isfinite(x)
+            for x in (power, soc, row.p_grid, row.p_pv_curtailment, ac, row.p_load, row.p_pv)
+            if x is not None
         ):
             raise ValueError("Missing power or non-finite plan value")
         if fleet:
@@ -268,7 +289,9 @@ def compile_schedule(
                 decision_w=watts,
                 soc=soc,
                 grid_w=row.p_grid,
-                hybrid_ac_w=row.p_hybrid_inverter,
+                hybrid_ac_w=ac,
+                load_w=row.p_load,
+                pv_w=row.p_pv,
                 curtail_w=row.p_pv_curtailment,
                 direction=sign,
                 differences=differences,
@@ -300,6 +323,7 @@ def compile_schedule(
         recurring_charge_possible="+" in minutes.values(),
         soc_target=battery.soc_target,
         grid_charging_forbidden=config.battery.no_charge_from_grid,
+        battery_export_forbidden=config.battery.no_discharge_to_grid,
         ramp_limits=(config.battery.dynamic_min, config.battery.dynamic_max)
         if config.battery.dynamic_enabled
         else None,
@@ -308,7 +332,7 @@ def compile_schedule(
             "Ramp limits, terminal SOC and hybrid AC limits",
             "PV versus grid charging source and actual battery power",
         ],
-        plan_warnings=plan.warnings,
+        plan_warning_count=len(plan.warnings),
         rows=rows,
         step_minutes=step,
         timezone=str(zone),
@@ -331,6 +355,7 @@ def compile_schedule(
 def preview(coordinator, *, battery_id=None, emma_device_id=None, in_self_consume=None):
     """Manual read-only diagnostics. Pass the EMMA device explicitly for managed sites."""
     result = dict(
+        execution_authorized=False,
         hardware_writes=0,
         expected_tou_sets=None,
         schedule_matches=None,
@@ -350,18 +375,33 @@ def preview(coordinator, *, battery_id=None, emma_device_id=None, in_self_consum
         topology = build_topology_from_entry(coordinator.config_entry)
         if emma_device_id and len(topology.batteries) > 1:
             raise ValueError("Shared or unresolved EMMA controller ownership")
+        runtime = getattr(coordinator.config_entry, "runtime_data", None)
+        last = getattr(getattr(runtime, "executor", None), "last_decision", None)
         if in_self_consume is None:
-            runtime = getattr(coordinator.config_entry, "runtime_data", None)
-            last = getattr(getattr(runtime, "executor", None), "last_decision", None)
             in_self_consume = bool(last and last.action == MODE_SELF_CONSUME)
+        profile_key = config.inverter.key
         options = config.inverter.options
         if len(topology.inverters) > 1:
+            if battery_id is None:
+                _check_controllers(topology)
+                result["fleet"] = {
+                    f"battery_{index}": preview(
+                        coordinator, battery_id=b.id, emma_device_id=emma_device_id
+                    )
+                    for index, b in enumerate(topology.batteries, 1)
+                    if (inv := topology.inverter_by_id(b.inverter_id))
+                    and inv.control_profile == "inverter/huawei_sun2000"
+                }
+                return result
             battery = next((b for b in topology.batteries if b.id == battery_id), None)
             if battery is None:
                 raise ValueError("Select a fleet battery")
             inverter = topology.inverter_by_id(battery.inverter_id)
             if inverter is None:
                 raise ValueError("Missing fleet inverter")
+            if inverter.control_profile != "inverter/huawei_sun2000":
+                raise ValueError("Not a Huawei battery target")
+            profile_key = inverter.control_profile
             options = inverter.options_dict()
         result.update(
             compile_schedule(
@@ -373,7 +413,9 @@ def preview(coordinator, *, battery_id=None, emma_device_id=None, in_self_consum
                 in_self_consume=in_self_consume,
             )
         )
-    except (ValueError, KeyError) as exc:
+    except KeyError:
+        return {**result, "blocked": "Missing configuration or timezone"}
+    except ValueError as exc:
         return {**result, "blocked": str(exc)}
     now = dt_util.utcnow()
     if (
@@ -381,13 +423,35 @@ def preview(coordinator, *, battery_id=None, emma_device_id=None, in_self_consum
         <= now
         < datetime.fromisoformat(result["valid_until_exclusive"])
     ):
-        result["blocked"] = result["blocked"] or "Outside the plan validity window"
+        result["blocked"] = "Outside the plan validity window"
+
+    def finish():
+        profile = (
+            getattr(coordinator, "profiles", {}).get(profile_key)
+            if profile_key == "inverter/huawei_sun2000"
+            else None
+        )
+        result["hybrid"] = plan_hybrid(
+            result,
+            config,
+            now,
+            battery_id=battery_id,
+            decision=last,
+            topology=topology,
+            profile=profile,
+            options=options,
+        )
+        return result
+
     device = emma_device_id or options.get("battery_device")
     if not isinstance(device, str) or not device.strip():
-        return {**result, "comparison": "No device selected"}
-    hw = result["hardware"] = discover(hass, device)
+        result["comparison"] = "No device selected"
+        return finish()
+    hw = result["hardware"] = discover(hass, device, options.get("inverter_device"))
+    hw["observation"] = passive.observe(coordinator, (battery_id, device), hw)
     if hw["target"] != (_EMMA if emma_device_id else _TOU):
-        return {**result, "comparison": "Unresolved TOU controller"}
+        result["comparison"] = "Unresolved TOU controller"
+        return finish()
     # A configured maximum is only a ceiling. It can disprove a match, never prove one.
     for key, direction in (
         ("storage_maximum_charging_power", -1),
@@ -411,4 +475,4 @@ def preview(coordinator, *, battery_id=None, emma_device_id=None, in_self_consum
         result["schedule_matches"] = not changed
         if not result["blocked"] and hw["tou_option"] and hw["service_registered"]:
             result["expected_tou_sets"] = int(changed)
-    return result
+    return finish()
