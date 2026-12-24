@@ -15,7 +15,7 @@ from . import huawei_passive as passive
 from .configuration import EmhassConfig
 from .const import MODE_FORCE_CHARGE, MODE_FORCE_DISCHARGE, MODE_IDLE, MODE_SELF_CONSUME
 from .fleet import Topology, build_topology_from_entry, request_snapshot, shared_actuator_errors
-from .huawei_hybrid import plan_hybrid
+from .huawei_hybrid import hybrid_diagnostics
 from .models import Plan
 from .strategy import decide_battery, decide_fleet_battery
 
@@ -379,7 +379,6 @@ def preview(coordinator, *, battery_id=None, emma_device_id=None, in_self_consum
         last = getattr(getattr(runtime, "executor", None), "last_decision", None)
         if in_self_consume is None:
             in_self_consume = bool(last and last.action == MODE_SELF_CONSUME)
-        profile_key = config.inverter.key
         options = config.inverter.options
         if len(topology.inverters) > 1:
             if battery_id is None:
@@ -401,7 +400,6 @@ def preview(coordinator, *, battery_id=None, emma_device_id=None, in_self_consum
                 raise ValueError("Missing fleet inverter")
             if inverter.control_profile != "inverter/huawei_sun2000":
                 raise ValueError("Not a Huawei battery target")
-            profile_key = inverter.control_profile
             options = inverter.options_dict()
         result.update(
             compile_schedule(
@@ -426,20 +424,8 @@ def preview(coordinator, *, battery_id=None, emma_device_id=None, in_self_consum
         result["blocked"] = "Outside the plan validity window"
 
     def finish():
-        profile = (
-            getattr(coordinator, "profiles", {}).get(profile_key)
-            if profile_key == "inverter/huawei_sun2000"
-            else None
-        )
-        result["hybrid"] = plan_hybrid(
-            result,
-            config,
-            now,
-            battery_id=battery_id,
-            decision=last,
-            topology=topology,
-            profile=profile,
-            options=options,
+        result["hybrid"] = hybrid_diagnostics(
+            result, config, now, battery_id=battery_id, decision=last
         )
         return result
 
