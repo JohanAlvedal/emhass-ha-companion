@@ -263,10 +263,6 @@ def _runtime_section(coordinator: EmhassCoordinator, entry: ConfigEntry) -> dict
             "last_dayahead": entry.runtime_data.scheduler._last_dayahead,
         },
     }
-    if coordinator.config.inverter.key == "inverter/huawei_sun2000":
-        from .huawei_tou import preview
-
-        sections["huawei_tou"] = lambda: preview(coordinator)
     result: dict[str, Any] = {"captured_at": now.isoformat()}
     for name, snapshot in sections.items():
         try:
