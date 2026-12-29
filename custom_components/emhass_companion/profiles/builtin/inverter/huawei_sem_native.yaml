@@ -1,0 +1,141 @@
+# Adapted from SEM Huawei action sequences, licensed under MIT.
+# Copyright (c) 2026 Henrik1986. See docs/huawei_sem_native.md for license.
+name: Huawei SUN2000 + LUNA2000 (SEM native TOU)
+kind: inverter
+version: 2
+brand: Huawei
+requires: wlcrs/huawei_solar with Advanced elevate permissions enabled
+untested: true
+docs: https://github.com/Henrik1986/sem-energy-manager
+description: >-
+  Native Huawei TOU, self-consumption, feed-in priority and discharge hold,
+  with the EMHASS plan as the decision source.
+notes: >-
+  Experimental opt-in profile, based on SEM's Huawei action sequences at
+  commit 18ebe0e565175559e7a4b3a16aa8eb89127f66fb. Select the grid-specific
+  charging power number (not maximum battery charging power), maximum
+  discharging power number, and working mode for the same battery.
+  This profile uses persistent Huawei settings: if Home Assistant stops
+  unexpectedly, the last mode remains active. Stop the previous controller
+  and cancel any existing forced override before selecting this profile.
+  Do not run SEM or Tibber battery control at the same time.
+  The native TOU periods are all-day, exactly as in SEM; leaving TOU stops
+  scheduled grid charging. Grid charging must be permitted on the inverter.
+  PV charging is never blocked by the global charging limit.
+control:
+  archetype: mode_and_magnitude
+  power_unit: w
+  signed: false
+  round_to: 10
+  lifetime: persistent
+  deadband_w: 100
+  min_write_interval_s: 5
+  restore_required: true
+  curtail_mode: export_limit
+  curtail_unit: w
+options:
+  battery_device:
+    name: Battery device
+    selector:
+      device:
+        integration: huawei_solar
+  inverter_device:
+    name: Inverter device for export limiting
+    required: false
+    selector:
+      device:
+        integration: huawei_solar
+  grid_charge_limit:
+    name: Maximum grid charging power (W)
+    description: Huawei storage_power_of_charge_from_grid. Not the global maximum battery charging power.
+    selector:
+      entity:
+        domain: number
+        integration: huawei_solar
+  discharge_limit:
+    name: Maximum discharging power (W)
+    suggest: [number.inverter_maximum_discharging_power, number.batteries_maximum_discharging_power]
+    selector:
+      entity:
+        domain: number
+        integration: huawei_solar
+  working_mode:
+    name: Battery working mode
+    suggest: [select.batteries_working_mode, select.inverter_working_mode_settings]
+    selector:
+      entity:
+        domain: select
+        integration: huawei_solar
+  normal_discharge_w:
+    name: Normal discharge limit (W)
+    selector:
+      number: {min: 0, max: 50000, step: 10, unit_of_measurement: W, mode: box}
+sensors:
+  battery_soc: sensor.batteries_state_of_capacity
+  battery_power: sensor.batteries_charge_discharge_power
+  grid_power: sensor.power_meter_active_power
+  pv_power: sensor.inverter_input_power
+actions:
+  force_charge:
+    - service: number.set_value
+      required_target: true
+      target: {entity_id: "{{ options.discharge_limit }}"}
+      data: {value: 0}
+    - service: number.set_value
+      required_target: true
+      target: {entity_id: "{{ options.grid_charge_limit }}"}
+      data: {value: "{{ power }}"}
+    - service: huawei_solar.set_tou_periods
+      target: {device_id: "{{ options.battery_device if not is_state(options.working_mode, 'time_of_use_luna2000') else '' }}"}
+      data: {periods: "00:00-23:59/1234567/+"}
+      delay_after_s: 60
+    - service: select.select_option
+      target: {entity_id: "{{ options.working_mode if not is_state(options.working_mode, 'time_of_use_luna2000') else '' }}"}
+      data: {option: time_of_use_luna2000}
+  idle:
+    - service: number.set_value
+      required_target: true
+      target: {entity_id: "{{ options.discharge_limit }}"}
+      data: {value: 0}
+    - service: number.set_value
+      required_target: true
+      target: {entity_id: "{{ options.grid_charge_limit }}"}
+      data: {value: 0}
+    - service: select.select_option
+      required_target: true
+      target: {entity_id: "{{ options.working_mode }}"}
+      data: {option: maximise_self_consumption}
+  force_discharge:
+    - service: number.set_value
+      required_target: true
+      target: {entity_id: "{{ options.grid_charge_limit }}"}
+      data: {value: 0}
+    - service: select.select_option
+      required_target: true
+      target: {entity_id: "{{ options.working_mode }}"}
+      data: {option: "{{ 'maximise_self_consumption' if no_discharge_to_grid else 'fully_fed_to_grid' }}"}
+    - service: number.set_value
+      required_target: true
+      target: {entity_id: "{{ options.discharge_limit }}"}
+      data: {value: "{{ [power, options.normal_discharge_w | float] | min }}"}
+  self_consume: &normal
+    - service: number.set_value
+      required_target: true
+      target: {entity_id: "{{ options.grid_charge_limit }}"}
+      data: {value: 0}
+    - service: select.select_option
+      required_target: true
+      target: {entity_id: "{{ options.working_mode }}"}
+      data: {option: maximise_self_consumption}
+    - service: number.set_value
+      required_target: true
+      target: {entity_id: "{{ options.discharge_limit }}"}
+      data: {value: "{{ options.normal_discharge_w | float }}"}
+  restore: *normal
+  curtail:
+    - service: huawei_solar.set_maximum_feed_grid_power
+      target: {device_id: "{{ options.inverter_device }}"}
+      data: {power: "{{ curtail_w }}"}
+  uncurtail:
+    - service: huawei_solar.reset_maximum_feed_grid_power
+      target: {device_id: "{{ options.inverter_device }}"}

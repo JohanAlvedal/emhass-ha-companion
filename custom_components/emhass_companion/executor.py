@@ -669,6 +669,14 @@ class Executor:
                 rules=["manual override active; uncurtailing"],
             )
 
+        # A native SEM profile holds discharge and grid charging until a usable plan exists.
+        sem_native = (
+            config.inverter.key == "inverter/huawei_sem_native" and self._fleet_topology() is None
+        )
+        fallback = MODE_IDLE if sem_native else MODE_SELF_CONSUME
+        fallback_reason = (
+            "holding discharge and grid charging" if sem_native else "falling back to self-consumption"
+        )
         if blind := self.coordinator.blind_sources:
             # The readings this would command the inverter from have been gone
             # long enough to be a fault rather than a blip (health.py). The
@@ -682,10 +690,9 @@ class Executor:
             # every appliance in the house is a far bigger intervention than
             # this fault warrants.
             return Decision(
-                action=MODE_SELF_CONSUME,
+                action=fallback,
                 reason=(
-                    f"source readings unavailable ({', '.join(blind)}); "
-                    "handing the battery back to the inverter"
+                    f"source readings unavailable ({', '.join(blind)}); {fallback_reason}"
                 ),
                 loads=self._decide_loads(use_plan=self._plan_usable()),
                 curtail=False,
@@ -697,8 +704,8 @@ class Executor:
             # run asked for. Fall back as a missing plan does until a full
             # solve arrives.
             return Decision(
-                action=MODE_SELF_CONSUME,
-                reason="plan is a fallback solve; falling back to self-consumption",
+                action=fallback,
+                reason=f"plan is a fallback solve; {fallback_reason}",
                 loads=self._decide_loads(use_plan=False),
                 curtail=False,
                 rules=["fallback solve is not acted on; uncurtailing"],
@@ -708,8 +715,8 @@ class Executor:
             # A plan that stopped being refreshed describes a world that no
             # longer exists. Falling back beats continuing to follow it.
             return Decision(
-                action=MODE_SELF_CONSUME,
-                reason="no current plan; falling back to self-consumption",
+                action=fallback,
+                reason=f"no current plan; {fallback_reason}",
                 loads=self._decide_loads(use_plan=False),
                 curtail=False,
                 rules=["no current plan; uncurtailing"],
@@ -718,7 +725,7 @@ class Executor:
         row = self.coordinator.data.plan.row_at(dt_util.utcnow())
         if row is None or row.p_batt is None:
             return Decision(
-                action=MODE_SELF_CONSUME,
+                action=fallback,
                 reason="plan has no battery power for this moment",
                 loads=self._decide_loads(use_plan=True),
                 curtail=False,
@@ -758,6 +765,15 @@ class Executor:
             self.last_decision is not None and self.last_decision.action == MODE_SELF_CONSUME
         )
         action, power, battery_rules = decide_battery(row, config, in_self_consume=in_self_consume)
+        if sem_native:
+            if abs(row.p_batt) <= DEFAULT_POWER_DEADBAND_W or (
+                row.p_batt < 0 and row.p_grid is not None and row.p_grid <= 0
+            ):
+                action, power = MODE_IDLE, 0.0
+                battery_rules.append("SEM native: hold discharge, allow PV charging")
+            elif row.p_batt > 0 and row.p_grid is not None and row.p_grid >= 0:
+                action, power = MODE_SELF_CONSUME, 0.0
+                battery_rules.append("SEM native: normal battery use for house load")
         planned_charge_w = power if action == MODE_FORCE_CHARGE else 0.0
         phase_cut_w = 0.0
         if planned_charge_w:
