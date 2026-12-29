@@ -8,7 +8,6 @@ other specific integration; that knowledge lives in the profile documents.
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 import logging
@@ -625,39 +624,6 @@ def render_action(
     to know exactly what *would* be called without calling it, and the only way
     to be sure of that is for both paths to produce the calls the same way.
     """
-    if profile.key == "inverter/huawei_sem_native" and action in (
-        "force_charge", "force_discharge", "idle", "self_consume", "restore"
-    ):
-        # Refuse a partial/misconfigured Huawei sequence before changing any setting.
-        if not options.get("battery_device") or (
-            options.get("grid_charge_limit") == options.get("discharge_limit")
-        ):
-            raise ProfileError("SEM Huawei: configure separate grid charge and discharge controls")
-        for key in ("grid_charge_limit", "discharge_limit", "working_mode"):
-            entity = options.get(key)
-            state = hass.states.get(entity) if isinstance(entity, str) else None
-            if state is None or state.state in ("unknown", "unavailable"):
-                raise ProfileError(f"SEM Huawei: {key} unavailable")
-            if key != "working_mode" and state.attributes.get("unit_of_measurement") != "W":
-                raise ProfileError(f"SEM Huawei: {key} must use W")
-            if key == "discharge_limit":
-                try:
-                    normal = float(options["normal_discharge_w"])
-                    maximum = float(state.attributes["max"])
-                except (KeyError, TypeError, ValueError) as err:
-                    raise ProfileError("SEM Huawei: invalid normal discharge limit") from err
-                if not 0 <= normal <= maximum:
-                    raise ProfileError("SEM Huawei: normal discharge limit outside hardware range")
-        mode = hass.states.get(options["working_mode"])
-        wanted = (
-            "time_of_use_luna2000"
-            if action == "force_charge"
-            else "fully_fed_to_grid"
-            if action == "force_discharge" and not variables.get("no_discharge_to_grid")
-            else "maximise_self_consumption"
-        )
-        if wanted not in mode.attributes.get("options", []):
-            raise ProfileError(f"SEM Huawei: unsupported working mode {wanted}")
     steps = profile.actions.get(action)
     if steps is None:
         raise ProfileError(
@@ -753,8 +719,6 @@ async def async_execute_steps(hass: HomeAssistant, steps: list[dict[str, Any]]) 
             blocking=True,
             target=target,
         )
-        if delay := step.get("delay_after_s"):
-            await asyncio.sleep(delay)
 
 
 def resolve_sensors(

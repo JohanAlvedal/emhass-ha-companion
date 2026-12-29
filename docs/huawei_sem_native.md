@@ -1,38 +1,59 @@
 # Huawei SEM native test profile
 
-Select **Huawei SUN2000 + LUNA2000 (SEM native TOU)** in inverter control.
-Leave the original profile untouched. Stop any previous controller and cancel
-an outstanding timed override before selecting this profile. Set the normal
-discharge limit, Huawei grid-charge-only power number, discharge limit and
-working mode for your battery. Allow grid charging in the Huawei integration
-if you intend to use grid charging.
+## Install
 
-EMHASS plans; this profile implements Huawei native actions:
+1. Download/install branch `feature/huawei-sem-native` of the Companion fork in HACS,
+   and restart Home Assistant. The upstream Companion version is unchanged.
+2. In Home Assistant, go to **Settings → Automations & scenes → Scripts**.
+   Create a new script, choose **Edit in YAML**, and paste the complete contents
+   of [huawei_sem_control_script.yaml](huawei_sem_control_script.yaml). Save it.
+   Confirm that the script entity/service ID is `script.emhass_huawei_sem_control`
+   (rename the entity if necessary). The script is required; HACS does not install
+   Home Assistant scripts from documentation. It is shared by all instances of
+   this profile and receives their individual hardware targets.
+3. In Companion select **Huawei SUN2000 + LUNA2000 (SEM native TOU)** in inverter
+   control and select the battery device, grid-charge-only power number,
+   discharge limit, working mode and normal discharge limit (kW). Select the inverter
+   device if using export limiting. The charge power field uses Huawei's
+   `storage_power_of_charge_from_grid`, not maximum battery charging power.
+4. Stop any previous controller, cancel any outstanding timed override, and
+   ensure that grid charging is permitted in Huawei Solar. Enable Companion
+   control when ready.
+
+## Behaviour
+
+EMHASS makes the decisions using the original Companion strategy/executor.
+The separate Huawei profile calls a standard Home Assistant script
+synchronously using the existing service-call interface. The script retains
+SEM's one-minute delay without introducing a delay feature in Companion.
 
 - Grid charge: block discharge, set grid charge power, program SEM's all-day
-  TOU, wait 60 seconds, select TOU. Subsequent power changes in TOU only
-  update the grid charge power.
+  TOU, wait 60 seconds, select TOU. Subsequent power changes in TOU do not
+  rewrite the period or switch the mode.
 - Hold: zero discharge and grid charging, return to self-consumption.
   Solar charging is not disabled.
-- Export: block grid charging, select feed-in priority and set discharge cap.
-- Normal use: block grid charging, select self-consumption, restore normal
-  discharge cap.
-- A single inverter without a usable plan goes to hold while control is enabled.
-  Explicitly disabling control returns to normal use.
-- The existing phase protection and multi-inverter dispatch remain in place.
-  Multi-inverter fallback, device behavior, and TOU persistence are not yet
-  validated on physical hardware.
+- Export: block grid charging, set the discharge cap, select feed-in priority.
+  With the existing Companion export-block setting, use self-consumption instead.
+- Normal use/handover: block grid charging, select self-consumption, restore
+  the configured normal discharge cap.
+- The upstream strategy is unchanged: no-grid-exchange plan rows can select
+  self-consumption even with zero planned battery power; absent/stale plans
+  fall back to self-consumption, as before. No new decision rules.
+- Each inverter receives its own configured targets. Existing multi-inverter
+  restrictions and phase protection are unchanged. During the one-minute
+  TOU activation delay, the Companion executor waits for the script to finish.
 
 Native TOU persists without Home Assistant. Unlike a timed forced command,
 an abrupt controller outage can leave TOU active; verify working mode during
 the first test and restore self-consumption manually if necessary. The charge
 limit is a grid-charge cap, not an exact battery-power guarantee in sunlight.
-This profile is experimental; never enable a second controller simultaneously.
+This profile is not hardware-verified; never enable a second controller simultaneously.
 
 Source: [SEM automations](https://github.com/Henrik1986/sem-energy-manager/blob/18ebe0e565175559e7a4b3a16aa8eb89127f66fb/custom_components/sem/resources/packages/sem/automation.yaml)
 and [Huawei adapter](https://github.com/Henrik1986/sem-energy-manager/blob/18ebe0e565175559e7a4b3a16aa8eb89127f66fb/custom_components/sem/systems/huawei.py).
 The actuator sequences are adapted from those sources, while retaining the
-Companion's decision and dispatch interfaces.
+Companion's decision and dispatch interfaces. SEM-specific price/EV planning
+is not copied because Companion already plans and applies its own limits.
 
 ## SEM upstream MIT license
 

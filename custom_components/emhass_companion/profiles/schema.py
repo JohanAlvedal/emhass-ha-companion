@@ -219,7 +219,6 @@ ACTION_STEP_SCHEMA = vol.Schema(
     {
         vol.Required("service"): cv.string,
         vol.Optional("required_target"): cv.boolean,
-        vol.Optional("delay_after_s"): vol.All(vol.Coerce(float), vol.Range(min=0, max=60)),
         vol.Optional("target"): dict,
         vol.Optional("data"): dict,
     }

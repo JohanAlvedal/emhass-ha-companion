@@ -1,0 +1,141 @@
+# Paste this into the Home Assistant script YAML editor. Save the script with
+# the entity/service ID script.emhass_huawei_sem_control.
+# Adapted from SEM (MIT), Copyright (c) 2026 Henrik1986.
+# Full MIT license and source links: docs/huawei_sem_native.md.
+alias: EMHASS Huawei SEM control
+description: Apply the Companion battery action using SEM Huawei commands.
+mode: queued
+max: 10
+sequence:
+  - variables:
+      self_mode: maximise_self_consumption
+      tou_mode: time_of_use_luna2000
+      export_mode: fully_fed_to_grid
+      wanted_mode: >-
+        {{ 'time_of_use_luna2000' if command == 'force_charge'
+           else 'fully_fed_to_grid' if command == 'force_discharge' and not no_discharge_to_grid
+           else 'maximise_self_consumption' }}
+  # Check the selected controls before the first hardware write.
+  - if:
+      - condition: template
+        value_template: >-
+          {{ command not in ['force_charge', 'force_discharge', 'idle', 'self_consume', 'restore']
+             or not battery_device
+             or grid_charge_limit == discharge_limit
+             or not grid_charge_limit.startswith('number.')
+             or not discharge_limit.startswith('number.')
+             or not working_mode.startswith('select.')
+             or not has_value(working_mode)
+             or wanted_mode not in (state_attr(working_mode, 'options') or [])
+             or not is_number(states(grid_charge_limit))
+             or not is_number(states(discharge_limit))
+             or state_attr(grid_charge_limit, 'unit_of_measurement') != 'W'
+             or state_attr(discharge_limit, 'unit_of_measurement') != 'W'
+             or state_attr(grid_charge_limit, 'min') != 0
+             or state_attr(discharge_limit, 'min') != 0
+             or not is_number(state_attr(grid_charge_limit, 'max'))
+             or not is_number(state_attr(discharge_limit, 'max'))
+             or not is_number(normal_discharge_w)
+             or not 0 <= normal_discharge_w | float <= state_attr(discharge_limit, 'max') | float
+             or not is_number(power_w)
+             or power_w | float < 0 }}
+    then:
+      - stop: Invalid Huawei controls, units, mode or power limits
+        error: true
+  - choose:
+      # SEM scheduled charge: set grid-charge power, write all-day TOU, wait
+      # one minute, select TOU. Discharge stays blocked and PV is not limited.
+      - conditions: "{{ command == 'force_charge' }}"
+        sequence:
+          - action: number.set_value
+            target:
+              entity_id: "{{ discharge_limit }}"
+            data:
+              value: 0
+          - action: number.set_value
+            target:
+              entity_id: "{{ grid_charge_limit }}"
+            data:
+              value: "{{ [power_w | float, state_attr(grid_charge_limit, 'max') | float] | min }}"
+          - if:
+              - condition: template
+                value_template: "{{ not is_state(working_mode, tou_mode) }}"
+            then:
+              - action: huawei_solar.set_tou_periods
+                data:
+                  device_id: "{{ battery_device }}"
+                  periods: "00:00-23:59/1234567/+"
+              - delay: "00:01:00"
+              - action: select.select_option
+                target:
+                  entity_id: "{{ working_mode }}"
+                data:
+                  option: "{{ tou_mode }}"
+      # SEM wait/save: maximum discharge = 0. Stop grid charging separately.
+      - conditions: "{{ command == 'idle' }}"
+        sequence:
+          - action: number.set_value
+            target:
+              entity_id: "{{ discharge_limit }}"
+            data:
+              value: 0
+          - action: number.set_value
+            target:
+              entity_id: "{{ grid_charge_limit }}"
+            data:
+              value: 0
+          - action: select.select_option
+            target:
+              entity_id: "{{ working_mode }}"
+            data:
+              option: "{{ self_mode }}"
+      # SEM export: configured discharge cap, then feed-in priority.
+      # Companion's export-block setting instead uses self-consumption.
+      - conditions: "{{ command == 'force_discharge' }}"
+        sequence:
+          - action: number.set_value
+            target:
+              entity_id: "{{ grid_charge_limit }}"
+            data:
+              value: 0
+          - if:
+              - condition: template
+                value_template: "{{ no_discharge_to_grid }}"
+            then:
+              - action: select.select_option
+                target:
+                  entity_id: "{{ working_mode }}"
+                data:
+                  option: "{{ self_mode }}"
+          - action: number.set_value
+            target:
+              entity_id: "{{ discharge_limit }}"
+            data:
+              value: "{{ [power_w | float, normal_discharge_w | float] | min }}"
+          - if:
+              - condition: template
+                value_template: "{{ not no_discharge_to_grid }}"
+            then:
+              - action: select.select_option
+                target:
+                  entity_id: "{{ working_mode }}"
+                data:
+                  option: "{{ export_mode }}"
+    # Normal use and explicit handover restore self-consumption. As in SEM,
+    # returning from TOU is how charging is stopped, not a force-stop command.
+    default:
+      - action: number.set_value
+        target:
+          entity_id: "{{ grid_charge_limit }}"
+        data:
+          value: 0
+      - action: select.select_option
+        target:
+          entity_id: "{{ working_mode }}"
+        data:
+          option: "{{ self_mode }}"
+      - action: number.set_value
+        target:
+          entity_id: "{{ discharge_limit }}"
+        data:
+          value: "{{ normal_discharge_w | float }}"
