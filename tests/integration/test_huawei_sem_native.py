@@ -3,26 +3,24 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
-from pathlib import Path
 
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.setup import async_setup_component
-from homeassistant.util import dt as dt_util
 from homeassistant.util.yaml import load_yaml
 import pytest
-from pytest_homeassistant_custom_component.common import async_fire_time_changed_exact
 
 from custom_components.emhass_companion.profiles import BUILTIN_ROOT
-from custom_components.emhass_companion.profiles.engine import async_execute_steps, render_action
+from custom_components.emhass_companion.profiles.engine import (
+    async_execute_steps,
+    render_action,
+    without_skipped_steps,
+)
 from custom_components.emhass_companion.profiles.schema import (
     Profile,
     ProfileError,
     validate_document,
 )
 
-SCRIPT_ID = "emhass_huawei_sem_control"
 GRID = "number.grid_charge"
 DISCHARGE = "number.discharge"
 MODE = "select.mode"
@@ -63,12 +61,7 @@ def sem_options(hass):
 
 @pytest.fixture
 async def hardware(hass: HomeAssistant, sem_options):
-    """Load the actual HA script and record its Huawei/number/select calls."""
-    path = Path(__file__).parents[2] / "docs" / "huawei_sem_control_script.yaml"
-    config = load_yaml(str(path))
-    assert await async_setup_component(hass, "script", {"script": {SCRIPT_ID: config}})
-    await hass.async_block_till_done()
-    assert hass.services.has_service("script", SCRIPT_ID)
+    """Record actual service calls dispatched by the unmodified profile engine."""
     calls = []
 
     async def record(call: ServiceCall):
@@ -111,40 +104,60 @@ def sequence(calls):
 @pytest.mark.parametrize(
     "action", ["force_charge", "force_discharge", "idle", "self_consume", "restore"]
 )
-def test_profile_uses_existing_blocking_script_service(hass, sem_profile, sem_options, action):
-    result = steps(hass, sem_profile, sem_options, action, power_w=2000)
-    assert len(result) == 1
-    assert result[0]["service"] == f"script.{SCRIPT_ID}"
-    assert result[0]["data"]["command"] == action
-    assert result[0]["data"]["power_w"] == 2000
-    assert result[0]["data"]["battery_device"] == "battery"
-    assert result[0]["data"]["grid_charge_limit"] == GRID
+def test_profile_uses_only_direct_hardware_calls(hass, sem_profile, sem_options, action):
+    result = without_skipped_steps(steps(hass, sem_profile, sem_options, action, power_w=2000))
+    assert result
+    assert {step["service"] for step in result} <= {
+        "number.set_value",
+        "select.select_option",
+        "huawei_solar.set_tou_periods",
+    }
 
 
 async def test_charge_native_tou(hass, sem_profile, sem_options, hardware):
     result = steps(hass, sem_profile, sem_options, "force_charge", power_w=-2000)
-    task = hass.async_create_background_task(async_execute_steps(hass, result), "test charge")
-    # The script writes the TOU period, then really waits for the full minute.
-    for _ in range(100):
-        await asyncio.sleep(0)
-        if len(hardware) == 3:
-            break
-    for _ in range(10):
-        await asyncio.sleep(0)
+    await async_execute_steps(hass, result)
     assert sequence(hardware) == [
         (DISCHARGE, 0),
         (GRID, 2000),
         ("battery", "00:00-23:59/1234567/+"),
+        (MODE, TOU),
     ]
-    assert not task.done()
-    async_fire_time_changed_exact(hass, dt_util.utcnow() + timedelta(seconds=30))
-    for _ in range(10):
-        await asyncio.sleep(0)
-    assert not task.done()
-    assert hass.states.is_state(MODE, SELF)
-    async_fire_time_changed_exact(hass, dt_util.utcnow() + timedelta(seconds=65))
-    await asyncio.wait_for(task, timeout=5)
+
+
+async def test_mode_waits_for_tou_service_to_return(hass, sem_profile, sem_options, hardware):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def write_tou(call: ServiceCall):
+        hardware.append((call.domain, call.service, dict(call.data)))
+        entered.set()
+        await release.wait()
+
+    hass.services.async_register("huawei_solar", "set_tou_periods", write_tou)
+    result = steps(hass, sem_profile, sem_options, "force_charge", power_w=-2000)
+    task = hass.async_create_background_task(async_execute_steps(hass, result), "test charge")
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        assert not task.done()
+        assert hass.states.is_state(MODE, SELF)
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 5)
     assert sequence(hardware)[-1] == (MODE, TOU)
+
+
+async def test_failed_tou_does_not_activate_mode(hass, sem_profile, sem_options, hardware):
+    async def fail_tou(_call: ServiceCall):
+        raise HomeAssistantError("TOU write failed")
+
+    hass.services.async_register("huawei_solar", "set_tou_periods", fail_tou)
+    with pytest.raises(HomeAssistantError, match="TOU write failed"):
+        await async_execute_steps(
+            hass, steps(hass, sem_profile, sem_options, "force_charge", power_w=-2000)
+        )
+    assert sequence(hardware) == [(DISCHARGE, 0), (GRID, 2000)]
+    assert hass.states.is_state(MODE, SELF)
 
 
 @pytest.mark.parametrize(
@@ -200,9 +213,19 @@ async def test_invalid_controls_fail_before_writes(hass, sem_profile, sem_option
     assert not hardware
 
 
-async def test_missing_script_cannot_write_hardware(hass, sem_profile, sem_options):
-    with pytest.raises(HomeAssistantError):
-        await async_execute_steps(hass, steps(hass, sem_profile, sem_options, "idle"))
+async def test_charge_respects_hardware_and_phase_guard_cap(
+    hass, sem_profile, sem_options, hardware
+):
+    hass.states.async_set(MODE, TOU, MODES)
+    await async_execute_steps(
+        hass, steps(hass, sem_profile, sem_options, "force_charge", power_w=-6000)
+    )
+    assert sequence(hardware) == [(DISCHARGE, 0), (GRID, 5000)]
+    hardware.clear()
+    await async_execute_steps(
+        hass, steps(hass, sem_profile, sem_options, "force_charge", power_w=-3000, ceiling_w=2555)
+    )
+    assert sequence(hardware) == [(DISCHARGE, 0), (GRID, 2550)]
 
 
 def test_curtailment_keeps_existing_native_services(hass, sem_profile, sem_options):

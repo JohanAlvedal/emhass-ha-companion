@@ -4,32 +4,26 @@
 
 1. Download/install branch `feature/huawei-sem-native` of the Companion fork in HACS,
    and restart Home Assistant. The upstream Companion version is unchanged.
-2. In Home Assistant, go to **Settings → Automations & scenes → Scripts**.
-   Create a new script, choose **Edit in YAML**, and paste the complete contents
-   of [huawei_sem_control_script.yaml](huawei_sem_control_script.yaml). Save it.
-   Confirm that the script entity/service ID is `script.emhass_huawei_sem_control`
-   (rename the entity if necessary). The script is required; HACS does not install
-   Home Assistant scripts from documentation. It is shared by all instances of
-   this profile and receives their individual hardware targets.
-3. In Companion select **Huawei SUN2000 + LUNA2000 (SEM native TOU)** in inverter
-   control and select the battery device, grid-charge-only power number,
-   discharge limit, working mode and normal discharge limit (kW). Select the inverter
-   device if using export limiting. The charge power field uses Huawei's
+2. Select **Huawei SUN2000 + LUNA2000 (SEM native TOU)** in Companion inverter
+   control. Select the battery device, grid-charge-only power number, discharge
+   limit, working mode and normal discharge limit (kW). Select the inverter
+   device if using export limiting. The charge-power field uses Huawei's
    `storage_power_of_charge_from_grid`, not maximum battery charging power.
-4. Stop any previous controller, cancel any outstanding timed override, and
+3. Stop any previous controller, cancel any outstanding timed override, and
    ensure that grid charging is permitted in Huawei Solar. Enable Companion
    control when ready.
+
+No additional Home Assistant scripts or automations are needed. All actions
+are defined in the inverter profile. If you installed the earlier optional
+HA script, this revision does not call it.
 
 ## Behaviour
 
 EMHASS makes the decisions using the original Companion strategy/executor.
-The separate Huawei profile calls a standard Home Assistant script
-synchronously using the existing service-call interface. The script retains
-SEM's one-minute delay without introducing a delay feature in Companion.
 
 - Grid charge: block discharge, set grid charge power, program SEM's all-day
-  TOU, wait 60 seconds, select TOU. Subsequent power changes in TOU do not
-  rewrite the period or switch the mode.
+  TOU, select TOU after the write service finishes. Subsequent power changes
+  in TOU do not rewrite the period or switch the mode.
 - Hold: zero discharge and grid charging, return to self-consumption.
   Solar charging is not disabled.
 - Export: block grid charging, set the discharge cap, select feed-in priority.
@@ -40,8 +34,13 @@ SEM's one-minute delay without introducing a delay feature in Companion.
   self-consumption even with zero planned battery power; absent/stale plans
   fall back to self-consumption, as before. No new decision rules.
 - Each inverter receives its own configured targets. Existing multi-inverter
-  restrictions and phase protection are unchanged. During the one-minute
-  TOU activation delay, the Companion executor waits for the script to finish.
+  restrictions and phase protection are unchanged.
+
+**Difference from SEM:** the existing profile engine waits for each service
+to return before calling the next, but has no explicit delay step. This
+profile does not add SEM's 60-second wait after writing TOU. This timing
+difference needs testing on physical hardware; a successful service call
+does not by itself prove the inverter is ready for its next mode.
 
 Native TOU persists without Home Assistant. Unlike a timed forced command,
 an abrupt controller outage can leave TOU active; verify working mode during

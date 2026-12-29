@@ -3,24 +3,24 @@
 name: Huawei SUN2000 + LUNA2000 (SEM native TOU)
 kind: inverter
 version: 2
-revision: 2
+revision: 3
 brand: Huawei
-requires: Huawei Solar with elevated permissions and the Huawei SEM control script
+requires: Huawei Solar with elevated permissions
 untested: true
 docs: https://github.com/JohanAlvedal/emhass-ha-companion/blob/feature/huawei-sem-native/docs/huawei_sem_native.md
 description: >-
   SEM's native Huawei modes and power limits, commanded by the existing
   Companion planner and executor. No timed forcible commands.
 notes: >-
-  Install script.emhass_huawei_sem_control from the documentation once before
-  enabling this profile. It uses standard Home Assistant actions, including
-  SEM's 60-second TOU activation delay. Select Huawei's grid-charge-only power
-  number, maximum discharge power number and battery working mode for the
-  same battery. Do not select the global charging power limit. Enable grid
-  charging on the inverter if required. Stop any previous battery controller
-  and cancel its timed overrides before taking control. Native modes persist
-  if Home Assistant stops unexpectedly. Do not run SEM or Tibber battery
-  control in parallel.
+  Select Huawei's grid-charge-only power number, maximum discharge power
+  number and battery working mode for the same battery. Do not select the
+  global charging power limit. Enable grid charging on the inverter if
+  required. Stop any previous battery controller and its timed overrides.
+  This profile uses Companion's existing sequential blocking service calls.
+  Unlike SEM it does not add a fixed 60-second TOU activation delay.
+  Verify activation on the actual inverter. Native modes persist if Home
+  Assistant stops unexpectedly. Do not run SEM or Tibber battery control
+  in parallel.
 control:
   archetype: mode_and_magnitude
   power_unit: w
@@ -76,14 +76,12 @@ sensors:
   grid_power: sensor.power_meter_active_power
   pv_power: sensor.inverter_input_power
 actions:
-  # Direct invocation waits for the HA script to finish (unlike script.turn_on).
-  # The existing profile engine already supports this. The same script can be
-  # used for separate inverters because each invocation receives its targets.
-  force_charge: &battery_action
-    - service: script.emhass_huawei_sem_control
+  force_charge:
+    - service: number.set_value
       required_target: true
-      target:
-        # Refuse invalid selected controls during rendering, before dispatch.
+      target: &validated_first_target
+        # The existing engine renders every step before starting any write.
+        # Fail the action if the configured Huawei controls are invalid.
         entity_id: >-
           {% set grid = options.charge_power_number %}
           {% set discharge = options.discharge_limit_number %}
@@ -91,7 +89,7 @@ actions:
           {% set wanted = 'time_of_use_luna2000' if action == 'force_charge'
              else 'fully_fed_to_grid' if action == 'force_discharge' and not no_discharge_to_grid
              else 'maximise_self_consumption' %}
-          {{ 'script.emhass_huawei_sem_control' if
+          {{ (discharge if action in ['force_charge', 'idle'] else grid) if
               options.battery_device and grid != discharge
               and grid.startswith('number.') and discharge.startswith('number.')
               and mode.startswith('select.') and has_value(mode)
@@ -104,19 +102,67 @@ actions:
               and is_number(options.max_discharge_kw)
               and 0 <= options.max_discharge_kw | float * 1000 <= state_attr(discharge, 'max') | float
               else '' }}
+      data: {value: 0}
+    - service: number.set_value
+      required_target: true
+      target: {entity_id: "{{ options.charge_power_number }}"}
       data:
-        command: "{{ action }}"
-        battery_device: "{{ options.battery_device }}"
-        grid_charge_limit: "{{ options.charge_power_number }}"
-        discharge_limit: "{{ options.discharge_limit_number }}"
-        working_mode: "{{ options.work_mode_select }}"
-        normal_discharge_w: "{{ options.max_discharge_kw | float * 1000 }}"
-        power_w: "{{ power }}"
-        no_discharge_to_grid: "{{ no_discharge_to_grid }}"
-  force_discharge: *battery_action
-  idle: *battery_action
-  self_consume: *battery_action
-  restore: *battery_action
+        value: "{{ [power, state_attr(options.charge_power_number, 'max') | float] | min }}"
+    # SEM writes its all-day charge period and then activates TOU. The
+    # Companion engine waits for the service to complete; it has no delay
+    # instruction. Only write the period on entering TOU.
+    - service: huawei_solar.set_tou_periods
+      target:
+        device_id: "{{ options.battery_device if not is_state(options.work_mode_select, 'time_of_use_luna2000') else '' }}"
+      data: {periods: "00:00-23:59/1234567/+"}
+    - service: select.select_option
+      target:
+        entity_id: "{{ options.work_mode_select if not is_state(options.work_mode_select, 'time_of_use_luna2000') else '' }}"
+      data: {option: time_of_use_luna2000}
+  idle:
+    - service: number.set_value
+      required_target: true
+      target: *validated_first_target
+      data: {value: 0}
+    - service: number.set_value
+      required_target: true
+      target: {entity_id: "{{ options.charge_power_number }}"}
+      data: {value: 0}
+    - service: select.select_option
+      required_target: true
+      target: {entity_id: "{{ options.work_mode_select }}"}
+      data: {option: maximise_self_consumption}
+  force_discharge:
+    - service: number.set_value
+      required_target: true
+      target: *validated_first_target
+      data: {value: 0}
+    # With battery export blocked, enter self-consumption before allowing discharge.
+    - service: select.select_option
+      target: {entity_id: "{{ options.work_mode_select if no_discharge_to_grid else '' }}"}
+      data: {option: maximise_self_consumption}
+    - service: number.set_value
+      required_target: true
+      target: {entity_id: "{{ options.discharge_limit_number }}"}
+      data:
+        value: "{{ [power, options.max_discharge_kw | float * 1000] | min }}"
+    - service: select.select_option
+      target: {entity_id: "{{ options.work_mode_select if not no_discharge_to_grid else '' }}"}
+      data: {option: fully_fed_to_grid}
+  self_consume: &normal
+    - service: number.set_value
+      required_target: true
+      target: *validated_first_target
+      data: {value: 0}
+    - service: select.select_option
+      required_target: true
+      target: {entity_id: "{{ options.work_mode_select }}"}
+      data: {option: maximise_self_consumption}
+    - service: number.set_value
+      required_target: true
+      target: {entity_id: "{{ options.discharge_limit_number }}"}
+      data: {value: "{{ options.max_discharge_kw | float * 1000 }}"}
+  restore: *normal
   curtail:
     - service: huawei_solar.set_maximum_feed_grid_power
       target: {device_id: "{{ options.inverter_device }}"}
