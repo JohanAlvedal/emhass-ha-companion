@@ -6,8 +6,12 @@ replacement of the other Huawei profiles is necessary.
 
 ## Setup
 
-Install the `feature/huawei-sem-native` branch and restart Home Assistant. In
-Companion's inverter profile picker select **Huawei SUN2000 + LUNA2000 (TOU
+Install the `feature/huawei-sem-native` branch, or replace `huawei_tou_hybrid.yaml`
+in `/config/emhass_companion/profiles/inverter/` and reload the Companion integration.
+Revision 2 has two new required entity choices; reselect/configure the profile
+with control off before enabling it. Set the grid-only Huawei maximum charging
+power to the wanted static ceiling (e.g. 5000 W) manually; the profile never touches
+that number. In Companion's inverter profile picker select **Huawei SUN2000 + LUNA2000 (TOU
 hybrid)**. In installations with a primary-inverter row the picker is in that
 row's Configure menu. The following Huawei entities are examples from the
 test installation; select the actual entities associated with the same battery.
@@ -16,12 +20,13 @@ test installation; select the actual entities associated with the same battery.
 | --- | --- |
 | Battery device | Batteries |
 | Inverter device | Inverter (optional, for export limiting) |
-| Maximum grid charging power | `number.inverter_grid_charge_maximum_power` |
+| Maximum total battery charging power | `number.inverter_maximum_charging_power` |
+| Charge from grid permission | `switch.batteries_charge_from_grid` |
 | Maximum discharging power | `number.inverter_maximum_discharging_power` |
 | Battery working mode | `select.batteries_working_mode` |
 | Excess PV energy use in TOU | `select.batteries_excess_pv_energy_use_in_tou` |
 | Existing Huawei TOU periods | `sensor.batteries_tou_charging_and_discharging_periods` |
-| Normal grid charging ceiling | 5000 W (within the actual register's maximum) |
+| Normal total charging ceiling | 5000 W (within the actual register's maximum) |
 | Normal discharge ceiling | 5000 W (within the actual register's maximum) |
 
 Select Companion's **Planned battery power**, **Planned grid power**, **Plan
@@ -29,10 +34,12 @@ out of date**, **Source readings unavailable**, **Optimisation status**, and
 **Mode** from the same Companion installation. Optionally select **Battery action**
 for a best-effort two-minute grace after a reported successful TOU write. The existing forecast attribute
 is the input, with timestamps and planned values in watts. The profile does
-not require another sensor. Keep grid charging permitted on the Huawei Solar
-integration, start in TOU mode, and stop SEM, Tibber and other controllers.
+not require another sensor. Start in TOU mode and stop SEM, Tibber and other
+controllers. The AC permission switch is normally enabled during valid TOU control.
 First inspect the Companion dry-run action and the existing inverter settings
-with control disabled. This profile is not hardware verified.
+with control disabled. Revision 1 TOU schedule readback was observed on the
+owner’s Huawei installation; the revised power and permission handling still
+requires hardware verification.
 
 ## How the profile works
 
@@ -44,22 +51,33 @@ with control disabled. This profile is not hardware verified.
   and each line receives the correct weekday. The profile selects at most
   seven current/future windows in a rolling horizon up to 24 hours ahead.
 * Reads the sensor's actual `Period 1`, `Period 2`, etc. attributes. A
-  matching schedule is not rewritten. If the readback sensor is unavailable
-  or the desired schedule is empty, the service is not called (the Huawei
-  service's parser does not accept an empty schedule reliably).
-* Current grid charge: cap to the Companion-commanded power and the
-  configured grid ceiling, only in a usable planned charge period. While
-  idle or discharging and with a confirmed future schedule, pre-arm the
-  first upcoming charge period's planned power, up to 5000 W by default.
-  When a schedule is newly written, the pre-arm waits for later readback;
-  the next active charge action can still write its requested power. With
-  no confirmed future period or when Companion cuts the current charge to
-  zero, the grid-charge cap remains zero. Persistent self-consumption
-  actions do not pre-arm grid charging because their unchanged action
-  is not periodically reissued by the existing executor.
-* Normal discharge to support the house: use the native TOU discharge
-  period and the requested cap in `Maximum discharging power`. A phase
-  guard discharge may replace the current `+` period with a `-` period.
+  matching schedule is not rewritten. If readback is unavailable, the schedule
+  is not written and grid charging permission is blocked. To clear old periods
+  when the desired schedule is empty, write the BESS inert no-days period
+  `00:00-00:14//+`. A readback of no effective periods already matches.
+  See [BESS Huawei controller](https://github.com/JohanAlvedal/bess-manager/blob/main/core/bess/huawei_controller.py#L122-L127).
+* Total battery charge is capped using `Maximum charging power`, including PV
+  charging. Network charging power is separately capped by the static Huawei
+  grid-only setting, not written by this profile. Ordinary TOU gaps do not
+  require setting either power number to zero. A number is written only if its
+  desired watt value differs from the current state. While idle or discharging
+  and with a confirmed future schedule, pre-arm the first upcoming charge or
+  discharge period’s planned power, up to 5000 W by default. Persistent
+  self-consumption actions do not pre-arm future periods because unchanged
+  actions are not periodically reissued by the existing executor.
+* Normally leave AC charge permission enabled. If rewriting removes an existing
+  charge period, temporarily turn AC charging off before writing the new list,
+  then re-enable only after the blocking schedule service succeeds. A guard
+  decision inhibiting a planned charge blocks AC permission instead of resetting
+  the power number. Unavailable readback, inactive/manual control, stale or
+  degraded planning also block AC permission. An unrelated static grid-only
+  ceiling never changes.
+* Normal discharge to support the house: use the native TOU discharge period
+  and the requested cap in `Maximum discharging power`. A phase guard discharge
+  may replace the current `+` period with a `-` period. Idle only sets discharge
+  power to zero if an existing/current or unverified discharge window could
+  otherwise discharge against the plan; when the schedule is confirmed the
+  cap recovers to the next requested limit or normal ceiling.
 * Battery export: if the Companion action is `force_discharge`, the plan
   requests positive battery power and negative grid power, and battery
   export is allowed, send `huawei_solar.forcible_discharge` with the
@@ -68,12 +86,11 @@ with control disabled. This profile is not hardware verified.
   any other action. No change of working mode during TOU sessions.
 * Select PV `charge` for planned battery charging and `fed_to_grid` for
   idle/discharge. When planning is unavailable or Companion returns to
-  manual/self-consumption, stop the override, cap grid charge to zero and
-  hand back to native self-consumption where the action is dispatched.
-  The explicit restore action does the same on normal disable/unload.
-  Manual idle holds both power directions at zero and directs excess PV
-  to the grid. A stale stored TOU schedule can remain in the inverter;
-  it is not cleared by sending an empty string.
+  manual/self-consumption, stop the override, disable AC charging permission,
+  restore the configured normal power ceilings if they differ, clear old TOU
+  periods when readback permits, and hand back to native self-consumption where
+  the action is dispatched. Manual idle clears the schedule and directs PV to
+  the grid. The explicit restore action hands back on normal disable/unload.
 
 ## Existing engine limitations and first hardware test
 
@@ -111,7 +128,7 @@ charging using this compiler.
 
 Hardware observations for the first test: confirm readback latency, TOU
 charging starts/stops, partial house discharge, force export stops at the
-quarter change, the correct PV priority is applied, and phase guard cuts
-network charging to zero when necessary. Do not run two battery controllers
+quarter change, the correct PV priority is applied, and phase guard blocks
+AC charging permission when a charge is inhibited. Do not run two battery controllers
 concurrently. The profile does not independently control charge/discharge
 SOC targets; EMHASS/Huawei's existing constraints remain authoritative.
