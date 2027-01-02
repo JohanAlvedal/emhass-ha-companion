@@ -1667,7 +1667,47 @@ class EmhassCompanionConfigFlow(_PriceFlowMixin, ConfigFlow, domain=DOMAIN):
     # -- solar ----------------------------------------------------------------
 
     async def async_step_pv(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        return await self._async_profile_step(PROFILE_KIND_PV, CONF_PV, "pv", user_input)
+        choices = available_profiles(self.hass, self._profiles, PROFILE_KIND_PV)
+        if not choices:
+            # Should not happen: every kind ships an always-available profile.
+            return self.async_abort(reason="no_profiles")
+
+        errors: dict[str, str] = {}
+        current_pv_entity = self._options.get(CONF_PV_ENTITY)
+        if user_input is not None:
+            flat = _flatten_sections(user_input)
+            pv_live = flat.get(CONF_PV_ENTITY) or None
+            if CONF_PROFILE in flat:
+                self._options[CONF_PV] = {
+                    CONF_PROFILE: flat[CONF_PROFILE],
+                    CONF_PROFILE_OPTIONS: {},
+                }
+                if pv_live:
+                    self._options[CONF_PV_ENTITY] = pv_live
+                else:
+                    self._options.pop(CONF_PV_ENTITY, None)
+                return await self.async_step_pv_options()
+            errors["base"] = "profile_required"
+            current_pv_entity = pv_live
+
+        ranked = _rank_profiles(_profiles_shown_first(PROFILE_KIND_PV, choices), PV_PROFILE_ORDER)
+        return self.async_show_form(
+            last_step=False,
+            step_id="pv",
+            data_schema=vol.Schema(
+                _pv_picker_schema(
+                    choices,
+                    current_pv_entity=current_pv_entity,
+                    advanced_open=bool(errors),
+                )
+            ),
+            errors=errors,
+            description_placeholders={
+                "profiles": "\n".join(
+                    f"- **{profile.name}** — {profile.description or ''}" for profile in ranked
+                )
+            },
+        )
 
     async def async_step_pv_options(
         self, user_input: dict[str, Any] | None = None
@@ -1814,17 +1854,10 @@ class EmhassCompanionConfigFlow(_PriceFlowMixin, ConfigFlow, domain=DOMAIN):
                 self._options["battery"] = _battery_blob_after_inverter_form(
                     self._options.get("battery"), _inverter_storage_from_input(user_input)
                 )
-                if pv_live := user_input.get(CONF_PV_ENTITY):
-                    self._options[CONF_PV_ENTITY] = pv_live
                 return await self.async_step_inverter()
 
         defaults = (
-            user_input
-            if user_input is not None
-            else {
-                **(self._options.get("battery") or {}),
-                CONF_PV_ENTITY: self._options.get(CONF_PV_ENTITY) or "",
-            }
+            user_input if user_input is not None else dict(self._options.get("battery") or {})
         )
         return self.async_show_form(
             last_step=False,
@@ -4379,12 +4412,31 @@ The values stay in ``options["battery"]`` where they always lived, so the split
 is a form change only: no migration, no new storage key."""
 
 INVERTER_ADVANCED_KEYS: Final = frozenset(
-    {CONF_INVERTER_EFFICIENCY_DC_AC, CONF_INVERTER_EFFICIENCY_AC_DC, CONF_PV_ENTITY}
+    {CONF_INVERTER_EFFICIENCY_DC_AC, CONF_INVERTER_EFFICIENCY_AC_DC}
 )
-"""Inverter form fields kept in the collapsed Advanced section.
+"""Inverter form fields kept in the collapsed Advanced section."""
 
-``CONF_PV_ENTITY`` is stored at the top level of the options, not in the
-battery blob, so it is in this set but not in ``INVERTER_KEYS``."""
+
+def _pv_picker_schema(
+    profiles: list[Profile],
+    *,
+    current: str | None = None,
+    current_pv_entity: str | None = None,
+    advanced_open: bool = False,
+) -> dict[Any, Any]:
+    """Build the Solar step form: forecast source picker plus optional live PV sensor."""
+    schema = _profile_picker_schema(
+        PROFILE_KIND_PV, profiles, current=current, advanced_open=advanced_open
+    )
+    advanced = schema.pop(ADVANCED_SECTION, None)
+    schema[_optional_blank(CONF_PV_ENTITY, {CONF_PV_ENTITY: current_pv_entity or ""})] = (
+        selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="sensor", device_class="power")
+        )
+    )
+    if advanced is not None:
+        schema[ADVANCED_SECTION] = advanced
+    return schema
 
 
 def inverter_schema(
@@ -4452,14 +4504,6 @@ def _inverter_fields(defaults: dict[str, Any]) -> dict[Any, Any]:
             default=defaults.get(CONF_INVERTER_EFFICIENCY_AC_DC, DEFAULT_INVERTER_EFFICIENCY),
         ): selector.NumberSelector(
             selector.NumberSelectorConfig(min=0.5, max=1.0, step=0.001, mode="slider")
-        ),
-        # The live PV reading, not an inverter setting as such -- but it is what
-        # the inverter reports, and no PV step has room for a non-profile field.
-        # Blended into the first naive-mpc-optim forecast step
-        # (payload.build_payload) when set; see number.MixBetaNumber for the
-        # blend weight.
-        _optional_blank(CONF_PV_ENTITY, defaults): selector.EntitySelector(
-            selector.EntitySelectorConfig(domain="sensor", device_class="power")
         ),
     }
 
@@ -4881,17 +4925,9 @@ class _PrimaryInverterStepsMixin:
                 options["battery"] = _battery_blob_after_inverter_form(
                     options.get("battery"), _inverter_storage_from_input(user_input)
                 )
-                options[CONF_PV_ENTITY] = user_input.get(CONF_PV_ENTITY) or None
                 return await self._async_save_primary(options)
 
-        defaults = (
-            user_input
-            if user_input is not None
-            else {
-                **options.get("battery", {}),
-                CONF_PV_ENTITY: options.get(CONF_PV_ENTITY) or "",
-            }
-        )
+        defaults = user_input if user_input is not None else dict(options.get("battery") or {})
         return self.async_show_form(
             step_id="inverter_settings",
             data_schema=vol.Schema(inverter_schema(defaults, hide_hybrid=hide_hybrid)),
@@ -5324,21 +5360,28 @@ class EmhassCompanionOptionsFlow(
             return self.async_abort(reason="no_profiles")
 
         errors: dict[str, str] = {}
+        current_pv_entity = options.get(CONF_PV_ENTITY)
         if user_input is not None:
             user_input = _flatten_picker(user_input, current)
+            pv_live = user_input.get(CONF_PV_ENTITY) or None
             if CONF_PROFILE in user_input:
                 self._pv_key = user_input[CONF_PROFILE]
                 self._pv_profiles = profiles
+                self._pv_entity = pv_live
                 return await self.async_step_pv_options()
             errors["base"] = "profile_required"
+            current_pv_entity = pv_live
 
         ranked = _rank_profiles(_profiles_shown_first(PROFILE_KIND_PV, choices), PV_PROFILE_ORDER)
         return self.async_show_form(
             last_step=False,
             step_id="pv",
             data_schema=vol.Schema(
-                _profile_picker_schema(
-                    PROFILE_KIND_PV, choices, current=current, advanced_open=bool(errors)
+                _pv_picker_schema(
+                    choices,
+                    current=current,
+                    current_pv_entity=current_pv_entity,
+                    advanced_open=bool(errors),
                 )
             ),
             errors=errors,
@@ -5355,11 +5398,13 @@ class EmhassCompanionOptionsFlow(
         options = dict(self.config_entry.options)
         profile = self._pv_profiles[self._pv_key]
 
-        user_input = _flatten_sections(user_input) if user_input is not None else None
         if user_input is not None or not profile.options:
+            options[CONF_PV_ENTITY] = self._pv_entity
             options[CONF_PV] = {
                 CONF_PROFILE: self._pv_key,
-                CONF_PROFILE_OPTIONS: user_input or {},
+                CONF_PROFILE_OPTIONS: (
+                    _flatten_sections(user_input) if user_input is not None else {}
+                ),
             }
             return self.async_create_entry(data=options)
 
